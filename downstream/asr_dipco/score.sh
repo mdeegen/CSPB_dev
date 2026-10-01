@@ -1,1 +1,0 @@
-../asr_ami/score.sh
