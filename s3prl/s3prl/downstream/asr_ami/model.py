@@ -13,6 +13,9 @@ where features is (B, T, input_dim) and logits is (B, T, output_dim).
 import torch
 import torch.nn as nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+from diarizen.models.eend.model_wavlm_conformer_gcc_solo_cspb_asr import (
+    Model as spatial_encoder,
+)
 
 
 class PositionalEncoding(nn.Module):
@@ -27,10 +30,12 @@ class PositionalEncoding(nn.Module):
         super().__init__()
         pe = torch.zeros(max_len, d_model)
         position = torch.arange(0, max_len).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, d_model, 2) * (-torch.log(torch.tensor(10000.0)) / d_model))
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2) * (-torch.log(torch.tensor(10000.0)) / d_model)
+        )
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
-        self.register_buffer('pe', pe.unsqueeze(0))  # (1, max_len, d_model)
+        self.register_buffer("pe", pe.unsqueeze(0))  # (1, max_len, d_model)
 
     def forward(self, x):
         """Add positional encoding to x.
@@ -41,7 +46,7 @@ class PositionalEncoding(nn.Module):
         Returns:
             (B, T, d_model) with positional signals added.
         """
-        return x + self.pe[:, :x.size(1)]
+        return x + self.pe[:, : x.size(1)]
 
 
 class TransformerASRModel(nn.Module):
@@ -66,7 +71,20 @@ class TransformerASRModel(nn.Module):
         max_len:         Maximum sequence length for positional encoding.
     """
 
-    def __init__(self, input_dim, output_dim, upstream_rate, d_model, nhead, dim_feedforward, dropout, activation, num_layers, pos_enc="sinusoidal", max_len=2048):
+    def __init__(
+        self,
+        input_dim,
+        output_dim,
+        upstream_rate,
+        d_model,
+        nhead,
+        dim_feedforward,
+        dropout,
+        activation,
+        num_layers,
+        pos_enc="sinusoidal",
+        max_len=2048,
+    ):
         super(TransformerASRModel, self).__init__()
 
         self.pos_enc = pos_enc
@@ -77,7 +95,14 @@ class TransformerASRModel(nn.Module):
         else:
             raise ValueError("Positional encoding not defined.")
 
-        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward, dropout=dropout, activation=activation, batch_first=True)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation=activation,
+            batch_first=True,
+        )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
 
         self.output_proj = nn.Linear(d_model, output_dim)
@@ -102,7 +127,9 @@ class TransformerASRModel(nn.Module):
             raise ValueError("Positional encoding not defined.")
 
         # True where positions are padding; the Transformer will ignore these.
-        mask = torch.arange(T, device=x.device).expand(B, T) >= lengths.unsqueeze(1).to(x.device)
+        mask = torch.arange(T, device=x.device).expand(B, T) >= lengths.unsqueeze(1).to(
+            x.device
+        )
 
         x = self.transformer(x, src_key_padding_mask=mask)
         x = self.output_proj(x)
@@ -126,9 +153,25 @@ class LSTMASRModel(nn.Module):
         num_layers:    Number of stacked LSTM layers.
     """
 
-    def __init__(self, input_dim, output_dim, upstream_rate, d_model, bidirectional, dropout, num_layers):
+    def __init__(
+        self,
+        input_dim,
+        output_dim,
+        upstream_rate,
+        d_model,
+        bidirectional,
+        dropout,
+        num_layers,
+    ):
         super().__init__()
-        self.lstm = nn.LSTM(input_dim, d_model, num_layers, dropout=dropout, batch_first=True, bidirectional=bidirectional)
+        self.lstm = nn.LSTM(
+            input_dim,
+            d_model,
+            num_layers,
+            dropout=dropout,
+            batch_first=True,
+            bidirectional=bidirectional,
+        )
         if bidirectional:
             self.output_proj = nn.Linear(d_model * 2, output_dim)
         else:
@@ -152,3 +195,27 @@ class LSTMASRModel(nn.Module):
         packed_out, _ = self.lstm(packed)
         out_padded, _ = pad_packed_sequence(packed_out, batch_first=True)
         return self.output_proj(out_padded), lengths
+
+
+class ASRencoder(nn.Module):
+
+    def __init__(
+        self,
+        output_dim,
+        **kwargs,
+    ):
+        super().__init__()
+        self.model = spatial_encoder(**kwargs)
+        d_model = kwargs.get("attention_in")
+        if d_model is None:
+            raise ValueError(
+                "'attention_in' must be provided in kwargs "
+                "because it defines the input dimension of output_proj."
+            )
+        self.output_proj = nn.Linear(d_model, output_dim)
+
+    def forward(self, gcc_features, lengths):
+
+        out = self.model(gcc_features)
+
+        return self.output_proj(out), lengths

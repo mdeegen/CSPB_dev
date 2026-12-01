@@ -12,6 +12,8 @@ It supports four meeting corpora and three downstream tasks, built on top of the
 | AliMeeting | ✓ | ✓ | ✓ |
 | MMCSG | ✓ | ✓ | |
 | DiPCo | ✓ | | |
+| NotSoFar | ✓ | | |
+| AISHELL-4 | ✓ | | |
 
 ## Prerequisites
 
@@ -45,10 +47,93 @@ bash data_prep/prepare_ami.sh
 bash data_prep/prepare_alimeeting.sh
 bash data_prep/prepare_mmcsg.sh
 bash data_prep/prepare_dipco.sh
+bash data_prep/prepare_notsofar.sh
+```
+### NotSoFar
+
+NotSoFar stores one `gt_transcription.json` per meeting. Its `mc_*`
+directories contain separate `ch*.wav` files. The preparation script treats every
+multi-channel device as an independent recording and merges that device's selected
+channels into one 16-kHz WAV. `sc_*` single-channel devices are ignored.
+Independent devices are never silently mixed.
+
+Pass the exact versioned split paths directly:
+
+```bash
+bash data_prep/prepare_notsofar.sh \
+  --output-root /path/to/CSPB/data/NotSoFar/recording \
+  --split train=/path/to/notsofar/train_root \
+  --split dev=/path/to/notsofar/dev_root \
+  --split test=/path/to/notsofar/test_root \
+  --channels all
 ```
 
-Set the corpus root path inside each script before running.
-Each script supports two recording conditions controlled by `cond`:
+All `mc_*` devices are written as separate recordings under `MDM/<split>/`.
+To prepare only one device, or to select a channel subset:
+
+```bash
+bash data_prep/prepare_notsofar.sh \
+  --output-root /path/to/CSPB/data/NotSoFar/recording \
+  --split train=/path/to/notsofar/train_root \
+  --device mc_plaza_0 \
+  --condition MDM_mc_plaza_0
+
+bash data_prep/prepare_notsofar.sh \
+  --output-root /path/to/CSPB/data/NotSoFar/recording \
+  --split train=/path/to/notsofar/train_root \
+  --channels ch0,ch2,ch4 \
+  --condition MDM_ch0_2_4
+```
+
+The output contains `wav.scp`, `segments`, `text`, `utt2spk`, and `reco2dur`.
+Run the NotSoFar ASR preparation afterwards. It creates one WAV per utterance,
+`utt2num_samples`, and the duration-filtered `train_filter` and `dev_filter`
+directories. Test remains unfiltered:
+
+```bash
+bash downstream/asr_notsofar/prepare_asr_seg.sh \
+  --recording-root /path/to/CSPB/data/NotSoFar/recording \
+  --asr-root /path/to/CSPB/data/NotSoFar/asr \
+  --condition MDM \
+  --split train --split dev --split test
+```
+
+`<ST/>`, `<FILL/>`, and `<UNKNOWN/>` are removed as annotation markers. Text is
+stored uppercase in word form; the ASR dataset converts it to character tokens and
+uses `|` for word boundaries. Annotation-only entries are excluded from ASR and
+written to `rejected.jsonl` with a reason; a summary is printed for each split.
+Build the matching character dictionary separately:
+
+```bash
+python3 data_prep/create_notsofar_dict.py \
+  --data-dir /path/to/CSPB/data/NotSoFar/recording/MDM/train \
+  --output-file /path/to/CSPB/data/NotSoFar/char.dict
+```
+
+Train with all seven channels retained in the WAVs and selected by the spatial
+ASR dataset at load time:
+
+```bash
+bash train_scripts/asr_notsofar.sh \
+  --asr-root /path/to/CSPB/data/NotSoFar/asr \
+  --dict /path/to/CSPB/data/NotSoFar/char.dict \
+  --condition MDM \
+  --channel 0,1,2,3,4,5,6
+```
+
+To use a specific dated/versioned corpus, provide its exact path in the recording
+preparation command. The script does not guess which version is newest:
+
+```bash
+bash data_prep/prepare_notsofar.sh \
+  --output-root /path/to/CSPB/data/NotSoFar/recording \
+  --split train=/path/to/train_set/240825.1_train \
+  --split dev=/path/to/dev_set/240825.1_dev \
+  --split test=/path/to/test_set/240825.1_test
+```
+
+The NotSoFar scripts use command-line paths. The generic dataset scripts below
+support their own conditions:
 
 - **SDM1** — single distant microphone (mono, channel 0).
 - **MDM** — all distant microphones (multi-channel).
@@ -62,6 +147,53 @@ bash data_prep/beamformit.sh
 ```
 
 This calls BeamformIt on selected channel subsets and writes a new Kaldi data directory.
+
+### AISHELL-4
+
+AISHELL-4 is prepared from `train_L`, `train_M`, `train_S`, and `test`. The three
+training source groups are combined into one output `train` split; their source
+group remains in the recording ID. FLAC input is converted to 16-kHz WAV while
+preserving all channels. TextGrid intervals provide ASR segments and matching RTTM
+files are used to resolve speaker IDs when the time overlap is unambiguous.
+
+Recording-level preparation:
+
+```bash
+bash data_prep/prepare_aishell4.sh \
+  --input-root /net/vol/deegen/db/aishell4 \
+  --output-root /path/to/CSPB/data/AISHELL4/recording \
+  --source-split train_L \
+  --source-split train_M \
+  --source-split train_S \
+  --source-split test \
+  --rttm-mode validate
+```
+
+The output contains `train/` and `test/` with `wav.scp`, `segments`, `text`,
+`utt2spk`, `reco2dur`, and `rejected.jsonl`. Use `--rttm-mode copy` when a
+future diarization pipeline should also receive copied RTTMs and `rttm.scp`.
+
+Create the dictionary separately from training data only:
+
+```bash
+python3 data_prep/create_aishell4_dict.py \
+  --data-dir /path/to/CSPB/data/AISHELL4/recording/train \
+  --output-file /path/to/CSPB/data/AISHELL4/char.dict
+```
+
+Create utterance-level ASR data and duration-filtered training data:
+
+```bash
+bash downstream/asr_aishell4/prepare_asr_seg.sh \
+  --recording-root /path/to/CSPB/data/AISHELL4/recording \
+  --asr-root /path/to/CSPB/data/AISHELL4/asr \
+  --split train \
+  --split test
+```
+
+This creates `asr/train`, `asr/train_filter`, and unfiltered `asr/test`. No
+development split is inferred from `test`; a real dev split must be supplied
+separately before validation-based training.
 
 ---
 
@@ -152,6 +284,7 @@ and add `-k ${ckpt}` to the `run_downstream.py` call.
 bash train_scripts/asr_ami.sh       # AMI
 bash train_scripts/asr_alm.sh       # AliMeeting
 bash train_scripts/asr_mmcsg.sh     # MMCSG
+bash train_scripts/asr_notsofar.sh  # NotSoFar spatial ASR
 ```
 
 **DiPCo note**: DiPCo has no training split. Its `dev` split is used for fine-tuning

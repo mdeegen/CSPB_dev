@@ -164,24 +164,41 @@ class DownstreamExpert(nn.Module):
                 2. sample_rate == 16000
                 3. directly loaded by torchaudio
         """
-        if not hasattr(self, f'{split}_dataset'):
-            setattr(self, f'{split}_dataset', ASRDataset(split, self.loaderrc[f'{split}_dir'], self.dictionary, **self.datarc))
+        if not hasattr(self, f"{split}_dataset"):
+            setattr(
+                self,
+                f"{split}_dataset",
+                ASRDataset(
+                    split, self.loaderrc[f"{split}_dir"], self.dictionary, **self.datarc
+                ),
+            )
 
-        if split == 'train':
+        if split == "train":
             return self._get_train_dataloader(self.train_dataset)
-        elif split == 'dev':
+        elif split == "dev":
             return self._get_dev_dataloader(self.dev_dataset)
-        elif split == 'test':
+        elif split == "test":
             return self._get_test_dataloader(self.test_dataset)
 
     def _get_train_dataloader(self, dataset):
         sampler = DistributedSampler(dataset) if is_initialized() else None
+        if sampler is not None:
+            indices = list(iter(sampler))
+
+            print(
+                f"[DATA DEBUG] rank={sampler.rank} "
+                f"world_size={sampler.num_replicas} "
+                f"dataset_size={len(dataset)} "
+                f"samples_per_rank={len(indices)} "
+                f"first_indices={indices[:10]}",
+                flush=True,
+            )
         return DataLoader(
             dataset,
-            batch_size=self.loaderrc['train_batchsize'],
+            batch_size=self.loaderrc["train_batchsize"],
             shuffle=(sampler is None),
             sampler=sampler,
-            num_workers=self.loaderrc['num_workers'],
+            num_workers=self.loaderrc["num_workers"],
             drop_last=False,
             pin_memory=True,
             collate_fn=dataset.collate_fn,
@@ -190,7 +207,7 @@ class DownstreamExpert(nn.Module):
     def _get_dev_dataloader(self, dataset):
         return DataLoader(
             dataset,
-            batch_size=self.loaderrc['eval_batchsize'],
+            batch_size=self.loaderrc["eval_batchsize"],
             shuffle=False,
             num_workers=self.loaderrc["num_workers"],
             drop_last=False,
@@ -201,7 +218,7 @@ class DownstreamExpert(nn.Module):
     def _get_test_dataloader(self, dataset):
         return DataLoader(
             dataset,
-            batch_size=self.loaderrc['eval_batchsize'],
+            batch_size=self.loaderrc["eval_batchsize"],
             shuffle=False,
             num_workers=self.loaderrc["num_workers"],
             drop_last=False,
@@ -348,7 +365,9 @@ class DownstreamExpert(nn.Module):
         log_probs, log_probs_len = self._get_log_probs(features)
         device = features[0].device
         labels = [l.int() for l in labels]
-        labels_len = torch.tensor([len(label) for label in labels]).int().to(device=device)
+        labels_len = (
+            torch.tensor([len(label) for label in labels]).int().to(device=device)
+        )
         labels = pad_sequence(
             labels,
             batch_first=True,
