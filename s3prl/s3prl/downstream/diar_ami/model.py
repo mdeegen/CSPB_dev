@@ -40,7 +40,7 @@ class Model(nn.Module):
             hidden, _ = self.rnn(features)
             predicted = self.linear(hidden)
         else:
-                predicted = self.linear(features)
+            predicted = self.linear(features)
         return predicted
 
 class BLSTM_FILM(nn.Module):

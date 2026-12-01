@@ -93,7 +93,7 @@ class S3PRLModel(Model):
         self.upstream = upstream
         self.featurizer = featurizer
         self.downstream = downstream
-        self.audio = AudioCustom(sample_rate=self.sample_rate, mono=None)
+        self.audio = AudioCustom(sample_rate=self.hparams.sample_rate, mono=None)
 
     def audio(self, file: str):
         waveform, sample_rate = torchaudio.load(file)
