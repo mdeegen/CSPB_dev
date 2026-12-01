@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*- #
 """*********************************************************************************************"""
+
 #   FileName     [ dataset.py ]
 #   Synopsis     [ LibriMix speech separation dataset ]
 #   Author       [ Zili Huang ]
@@ -23,7 +24,8 @@ from torch.utils.data.dataset import Dataset
 import librosa
 import soundfile as sf
 from torch.utils.data import DataLoader
-from s3prl.downstream.sep_ami.noise import * 
+from s3prl.downstream.sep_ami.noise import *
+
 
 def compute_snr(signal, noise):
     sig_pwr = np.mean(signal**2)
@@ -34,6 +36,7 @@ def compute_snr(signal, noise):
         return np.inf
     else:
         return 10.0 * np.log10(sig_pwr / noz_pwr)
+
 
 # Code from https://github.com/fgnt/sms_wsj
 def get_rir_start_sample(h, level_ratio=1e-1):
@@ -61,27 +64,30 @@ def get_rir_start_sample(h, level_ratio=1e-1):
     if h.ndim > 1:
         assert h.shape[0] < 20, h.shape
         h = np.reshape(h, (-1, h.shape[-1]))
-        start_sample_list = [get_rir_start_sample(h_, level_ratio=level_ratio) for h_ in h]
+        start_sample_list = [
+            get_rir_start_sample(h_, level_ratio=level_ratio) for h_ in h
+        ]
         return np.min(start_sample_list)
 
     abs_h = np.abs(h)
     max_index = np.argmax(abs_h)
     max_abs_value = abs_h[max_index]
     # +1 because python excludes the last value
-    larger_than_threshold = abs_h[:max_index + 1] > level_ratio * max_abs_value
+    larger_than_threshold = abs_h[: max_index + 1] > level_ratio * max_abs_value
 
     # Finds first occurrence of max
     rir_start_sample = np.argmax(larger_than_threshold)
     return rir_start_sample
+
 
 class SeparationDataset(Dataset):
     def __init__(
         self,
         data_dir,
         rate=16000,
-        src_cond='wav',
-        tgt_conds='s1,s2',
-        channel='0',
+        src_cond="wav",
+        tgt_conds="s1,s2",
+        channel="0",
         n_fft=512,
         hop_length=160,
         win_length=400,
@@ -92,8 +98,8 @@ class SeparationDataset(Dataset):
         self.data_dir = data_dir
         self.rate = rate
         self.src_cond = src_cond
-        self.tgt_conds = [cond for cond in tgt_conds.split(',')]
-        self.channel = [int(c) for c in channel.split(',')]
+        self.tgt_conds = [cond for cond in tgt_conds.split(",")]
+        self.channel = [int(c) for c in channel.split(",")]
         if len(self.channel) == 1:
             self.channel = self.channel[0]
         self.n_fft = n_fft
@@ -101,10 +107,13 @@ class SeparationDataset(Dataset):
         self.win_length = win_length
         self.n_srcs = len(self.tgt_conds)
 
-        for f in [self.src_cond] + self.tgt_conds + ['mix']:
+        for f in [self.src_cond] + self.tgt_conds + ["mix"]:
             assert os.path.exists("{}/{}.scp".format(data_dir, f))
         self.utt2srcpath = self.get_utt2path("{}/{}.scp".format(data_dir, src_cond))
-        self.utt2tgtpaths = [self.get_utt2path("{}/{}.scp".format(data_dir, tgt_cond)) for tgt_cond in self.tgt_conds]
+        self.utt2tgtpaths = [
+            self.get_utt2path("{}/{}.scp".format(data_dir, tgt_cond))
+            for tgt_cond in self.tgt_conds
+        ]
         self.utt2mixpath = self.get_utt2path("{}/mix.scp".format(data_dir))
 
         self.uttlist = list(self.utt2srcpath.keys())
@@ -114,10 +123,10 @@ class SeparationDataset(Dataset):
 
     def get_utt2path(self, fname):
         utt2path = {}
-        with open(fname, 'r') as fh:
+        with open(fname, "r") as fh:
             content = fh.readlines()
         for line in content:
-            line = line.strip('\n')
+            line = line.strip("\n")
             utt, path = line.split()
             utt2path[utt] = path
         return utt2path
@@ -125,10 +134,39 @@ class SeparationDataset(Dataset):
     def __len__(self):
         return len(self.uttlist)
 
+    def get_audio_path(self, path):
+        if not os.path.exists(path):
+            # Data may be listed with the shared-storage root, while this
+            # machine stores the same relative tree under its scratch root.
+            # marker = "/CSPB/"  # TODO: Or marker from marc data, this on is adrian data
+            if "/CSPB/" in path and "meise" in path:
+                relative_path = path.rsplit("/CSPB/", 1)[1]
+                path = os.path.join(
+                    "/scratch/hpc-prf-nt1/deegen/data/CSPB", relative_path
+                )
+            elif "/cspb/data" in path and "deegen" in path:
+                relative_path = path.rsplit("/cspb/data/", 1)[1]
+                path = os.path.join(
+                    "/scratch/hpc-prf-nt1/deegen/data/CSPB", relative_path
+                )
+            else:
+                raise FileNotFoundError(f"Audio file not found: {path}")
+
+            if not os.path.exists(path):
+                relative_path = path.rsplit("/hpc-prf-nt1/", 1)[1]
+                path = os.path.join("/scratch/hpc-prf-nt2", relative_path)
+            return path
+        else:
+            return path
+
     def __getitem__(self, i):
         uttname = self.uttlist[i]
 
         src_audio_path = self.utt2srcpath[uttname]
+
+        if not os.path.exists(src_audio_path):
+            src_audio_path = self.get_audio_path(src_audio_path)
+
         src_audio, sr = sf.read(src_audio_path)
         if len(src_audio.shape) == 2:
             src_audio = src_audio[:, self.channel]
@@ -140,6 +178,9 @@ class SeparationDataset(Dataset):
         tgt_list = []
         for j, tgt_cond in enumerate(self.tgt_conds):
             tgt_audio_path = self.utt2tgtpaths[j][uttname]
+
+            if not os.path.exists(tgt_audio_path):
+                tgt_audio_path = self.get_audio_path(tgt_audio_path)
             tgt_audio, sr = sf.read(tgt_audio_path)
             if len(tgt_audio.shape) == 2:
                 tgt_audio = tgt_audio[:, self.ref_channel]
@@ -147,6 +188,10 @@ class SeparationDataset(Dataset):
         tgt_audio = np.stack(tgt_list, 0)
 
         mix_audio_path = self.utt2mixpath[uttname]
+
+        if not os.path.exists(mix_audio_path):
+            mix_audio_path = self.get_audio_path(mix_audio_path)
+
         mix_audio, sr = sf.read(mix_audio_path)
         if len(mix_audio.shape) == 2:
             mix_audio = mix_audio[:, self.ref_channel]
@@ -156,14 +201,20 @@ class SeparationDataset(Dataset):
 
         if self.chunk_size > 0:
             if self.chunk_size < num_samples:
-                start_sample = np.random.randint(low=0, high=num_samples-self.chunk_size)
-                tgt_audio = tgt_audio[:, start_sample:start_sample+self.chunk_size]
-                src_audio = src_audio[start_sample:start_sample+self.chunk_size]
-                mix_audio = mix_audio[start_sample:start_sample+self.chunk_size]
+                start_sample = np.random.randint(
+                    low=0, high=num_samples - self.chunk_size
+                )
+                tgt_audio = tgt_audio[:, start_sample : start_sample + self.chunk_size]
+                src_audio = src_audio[start_sample : start_sample + self.chunk_size]
+                mix_audio = mix_audio[start_sample : start_sample + self.chunk_size]
             else:
-                tgt_audio = np.pad(tgt_audio, [(0, 0), (0, self.chunk_size - num_samples)])
+                tgt_audio = np.pad(
+                    tgt_audio, [(0, 0), (0, self.chunk_size - num_samples)]
+                )
                 if len(src_audio.shape) == 2:
-                    src_audio = np.pad(src_audio, [(0, self.chunk_size - num_samples), (0, 0)])
+                    src_audio = np.pad(
+                        src_audio, [(0, self.chunk_size - num_samples), (0, 0)]
+                    )
                 elif len(src_audio.shape) == 1:
                     src_audio = np.pad(src_audio, (0, self.chunk_size - num_samples))
                 mix_audio = np.pad(mix_audio, (0, self.chunk_size - num_samples))
@@ -173,35 +224,55 @@ class SeparationDataset(Dataset):
     def collate_fn(self, batch):
         sorted_batch = sorted(batch, key=lambda x: -x[1].shape[0])
         bs = len(sorted_batch)
-        src_audios = torch.stack([torch.from_numpy(sorted_batch[i][0]).float() for i in range(bs)], 0)
-        tgt_audios = torch.stack([torch.from_numpy(sorted_batch[i][1]).float() for i in range(bs)], 0)
-        mix_audios = torch.stack([torch.from_numpy(sorted_batch[i][2]).float() for i in range(bs)], 0)
+        src_audios = torch.stack(
+            [torch.from_numpy(sorted_batch[i][0]).float() for i in range(bs)], 0
+        )
+        tgt_audios = torch.stack(
+            [torch.from_numpy(sorted_batch[i][1]).float() for i in range(bs)], 0
+        )
+        mix_audios = torch.stack(
+            [torch.from_numpy(sorted_batch[i][2]).float() for i in range(bs)], 0
+        )
         uttname_list = [sorted_batch[i][3] for i in range(bs)]
         src_stft = torch.stft(
-                mix_audios,
-                self.n_fft,
-                hop_length=self.hop_length,
-                win_length=self.win_length,
-                window=torch.hann_window(self.win_length).to(mix_audios.device),
-                return_complex=True
-            )
-        src_stft = (src_stft.view(bs, -1, src_stft.size(1), src_stft.size(2))).permute(0,1,3,2)
+            mix_audios,
+            self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=torch.hann_window(self.win_length).to(mix_audios.device),
+            return_complex=True,
+        )
+        src_stft = (src_stft.view(bs, -1, src_stft.size(1), src_stft.size(2))).permute(
+            0, 1, 3, 2
+        )
         src_stft_mag = torch.abs(src_stft) + 1e-10
         src_stft_phase = src_stft / src_stft_mag
-        
+
         tgt_stft = torch.stft(
-                tgt_audios.view(-1, tgt_audios.size(-1)),
-                self.n_fft,
-                hop_length=self.hop_length,
-                win_length=self.win_length,
-                window=torch.hann_window(self.win_length).to(tgt_audios.device),
-                return_complex=True
-            )
-        tgt_stft = (tgt_stft.view(bs, -1, tgt_stft.size(1), tgt_stft.size(2))).permute(0,1,3,2)
+            tgt_audios.view(-1, tgt_audios.size(-1)),
+            self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=torch.hann_window(self.win_length).to(tgt_audios.device),
+            return_complex=True,
+        )
+        tgt_stft = (tgt_stft.view(bs, -1, tgt_stft.size(1), tgt_stft.size(2))).permute(
+            0, 1, 3, 2
+        )
         tgt_stft_mag = torch.abs(tgt_stft) + 1e-10
         tgt_stft_phase = tgt_stft / tgt_stft_mag
 
-        return src_audios, mix_audios, tgt_audios, src_stft_mag, tgt_stft_mag, src_stft_phase, tgt_stft_phase, uttname_list
+        return (
+            src_audios,
+            mix_audios,
+            tgt_audios,
+            src_stft_mag,
+            tgt_stft_mag,
+            src_stft_phase,
+            tgt_stft_phase,
+            uttname_list,
+        )
+
 
 class SeparationDatasetUttGroup(Dataset):
     def __init__(
@@ -209,11 +280,11 @@ class SeparationDatasetUttGroup(Dataset):
         data_dir,
         sdm1_dir,
         rate=16000,
-        channel='0',
+        channel="0",
         normalize=0,
     ):
         super(SeparationDatasetUttGroup, self).__init__()
-        for f in ['wav.scp', 'text']:
+        for f in ["wav.scp", "text"]:
             assert os.path.exists("{}/{}".format(data_dir, f))
         assert os.path.exists("{}/wav.scp".format(sdm1_dir))
         self.utt2path = self.get_utt2path("{}/wav.scp".format(data_dir))
@@ -221,37 +292,72 @@ class SeparationDatasetUttGroup(Dataset):
         self.utt2textlist = self.get_utt2textlist("{}/text".format(data_dir))
         self.uttlist = list(self.utt2path.keys())
         self.uttlist.sort()
-        self.channel = [int(c) for c in channel.split(',')]
+        self.channel = [int(c) for c in channel.split(",")]
         if len(self.channel) == 1:
             self.channel = self.channel[0]
         self.normalize = normalize
 
     def get_utt2path(self, fname):
         utt2path = {}
-        with open(fname, 'r') as fh:
+        with open(fname, "r") as fh:
             content = fh.readlines()
         for line in content:
-            line = line.strip('\n')
+            line = line.strip("\n")
             utt, path = line.split()
             utt2path[utt] = path
         return utt2path
 
     def get_utt2textlist(self, fname):
         utt2textlist = {}
-        with open(fname, 'r') as fh:
+        with open(fname, "r") as fh:
             content = fh.readlines()
         for line in content:
-            line = line.strip('\n')
+            line = line.strip("\n")
             utt, text = line.split(None, 1)
-            textlist = text.split('#')
-            utt2textlist[utt] = [' '.join(text.split()[1:]) for text in textlist]
+            textlist = text.split("#")
+            utt2textlist[utt] = [" ".join(text.split()[1:]) for text in textlist]
         return utt2textlist
+
+    def get_audio_path(self, path):
+        if not os.path.exists(path):
+            # Data may be listed with the shared-storage root, while this
+            # machine stores the same relative tree under its scratch root.
+            # marker = "/CSPB/"  # TODO: Or marker from marc data, this on is adrian data
+            if "/CSPB/" in path and "meise" in path:
+                relative_path = path.rsplit("/CSPB/", 1)[1]
+                path = os.path.join(
+                    "/scratch/hpc-prf-nt1/deegen/data/CSPB", relative_path
+                )
+            elif "/cspb/data" in path and "deegen" in path:
+                relative_path = path.rsplit("/cspb/data/", 1)[1]
+                path = os.path.join(
+                    "/scratch/hpc-prf-nt1/deegen/data/CSPB", relative_path
+                )
+            else:
+                raise FileNotFoundError(f"Audio file not found: {path}")
+
+            if not os.path.exists(path):
+                relative_path = path.rsplit("/hpc-prf-nt1/", 1)[1]
+                path = os.path.join("/scratch/hpc-prf-nt2", relative_path)
+            return path
+        else:
+            return path
 
     def __getitem__(self, i):
         uttname = self.uttlist[i]
         uttpath = self.utt2path[uttname]
+
+        # print(uttpath)
+        if not os.path.exists(uttpath):
+            uttpath = self.get_audio_path(uttpath)
+        #     print("Updated path", uttpath)
         audio, sr = sf.read(uttpath)
+
         sdm_uttpath = self.utt2sdmpath[uttname]
+        # sdm1_audio, sr = sf.read(sdm_uttpath)
+
+        if not os.path.exists(sdm_uttpath):
+            sdm_uttpath = self.get_audio_path(sdm_uttpath)
         sdm1_audio, sr = sf.read(sdm_uttpath)
 
         max_val = max(np.max(np.abs(audio)), np.max(np.abs(sdm1_audio)))
@@ -274,6 +380,7 @@ class SeparationDatasetUttGroup(Dataset):
     def __len__(self):
         return len(self.uttlist)
 
+
 class OnlineSeparationDatasetAMI(Dataset):
     def __init__(
         self,
@@ -281,7 +388,7 @@ class OnlineSeparationDatasetAMI(Dataset):
         add_reverb=True,
         RIR_dir=None,
         add_noise=False,
-        noise_type='none',
+        noise_type="none",
         noise_scp_file=None,
         full_overlap=False,
         s1_first=False,
@@ -293,19 +400,26 @@ class OnlineSeparationDatasetAMI(Dataset):
         min_snr=5,
         max_snr=20,
         rate=16000,
-        channel='0',
+        channel="0",
         n_fft=512,
         hop_length=160,
         win_length=400,
         chunk_size=4.0,
         normalize=True,
-        target='clean',
+        target="clean",
         ref_channel=0,
     ):
         super(OnlineSeparationDatasetAMI, self).__init__()
         self.data_dir = data_dir
         self.utt2path = self.get_utt2path("{}/wav.scp".format(data_dir))
-        self.utt2path, self.reco2dur, self.location2dur, self.location2spk, self.spk2dur, self.spk2utt = self.parse_data_dir(data_dir)
+        (
+            self.utt2path,
+            self.reco2dur,
+            self.location2dur,
+            self.location2spk,
+            self.spk2dur,
+            self.spk2utt,
+        ) = self.parse_data_dir(data_dir)
         self.uttlist = list(self.utt2path.keys())
         self.uttlist.sort()
         self.spklist = list(self.spk2dur.keys())
@@ -329,12 +443,16 @@ class OnlineSeparationDatasetAMI(Dataset):
         else:
             self.noise2path = None
             self.noiselist = None
-        print("Loading {} clean audios, {} speakers".format(len(self.uttlist), len(self.spklist)))
+        print(
+            "Loading {} clean audios, {} speakers".format(
+                len(self.uttlist), len(self.spklist)
+            )
+        )
         if self.add_reverb:
             print("{} RIR files".format(len(self.RIR_list)))
         if self.add_noise:
             print("{} noise files".format(len(self.noiselist)))
-        
+
         # parameters for mixture simulation
         self.full_overlap = full_overlap
         self.s1_first = s1_first
@@ -345,7 +463,7 @@ class OnlineSeparationDatasetAMI(Dataset):
         self.snr_range = [min_snr, max_snr]
 
         self.rate = rate
-        self.channel = [int(c) for c in channel.split(',')]
+        self.channel = [int(c) for c in channel.split(",")]
         if len(self.channel) == 1:
             self.channel = self.channel[0]
         self.n_fft = n_fft
@@ -357,20 +475,20 @@ class OnlineSeparationDatasetAMI(Dataset):
 
     def get_utt2path(self, fname):
         utt2path = {}
-        with open(fname, 'r') as fh:
+        with open(fname, "r") as fh:
             content = fh.readlines()
         for line in content:
-            line = line.strip('\n')
+            line = line.strip("\n")
             utt, path = line.split()
             utt2path[utt] = path
         return utt2path
 
     def get_reco2dur(self, fname):
         reco2dur = {}
-        with open(fname, 'r') as fh:
+        with open(fname, "r") as fh:
             content = fh.readlines()
         for line in content:
-            line = line.strip('\n')
+            line = line.strip("\n")
             utt, duration = line.split()
             reco2dur[utt] = float(duration)
         return reco2dur
@@ -381,7 +499,9 @@ class OnlineSeparationDatasetAMI(Dataset):
         return RIRlist
 
     def parse_data_dir(self, src_dir):
-        assert os.path.exists("{}/wav.scp".format(src_dir)) and os.path.exists("{}/reco2dur".format(src_dir))
+        assert os.path.exists("{}/wav.scp".format(src_dir)) and os.path.exists(
+            "{}/reco2dur".format(src_dir)
+        )
         utt2path = self.get_utt2path("{}/wav.scp".format(src_dir))
         reco2dur = self.get_reco2dur("{}/reco2dur".format(src_dir))
         uttlist = list(utt2path.keys())
@@ -389,7 +509,7 @@ class OnlineSeparationDatasetAMI(Dataset):
         location2dur, location2spk, spk2dur, spk2utt = {}, {}, {}, {}
         for utt in uttlist:
             location = utt[0]
-            spk = utt.split('_')[1]
+            spk = utt.split("_")[1]
             duration = reco2dur[utt]
             if location not in location2dur:
                 location2dur[location] = 0
@@ -407,16 +527,21 @@ class OnlineSeparationDatasetAMI(Dataset):
             spklist = list(set(location2spk[loc]))
             spklist.sort()
             location2spk[loc] = spklist
-        return utt2path, reco2dur, location2dur, location2spk, spk2dur, spk2utt 
+        return utt2path, reco2dur, location2dur, location2spk, spk2dur, spk2utt
 
     def compute_energy_dB(self, src):
-        #assert len(src.shape) == 1
-        return 10 * np.log10(max(1e-20, np.mean(src ** 2)))
-    
+        # assert len(src.shape) == 1
+        return 10 * np.log10(max(1e-20, np.mean(src**2)))
+
     def scale_audios(self, srcs, snr_list):
         energy_dB_list = [self.compute_energy_dB(src) for src in srcs]
-        gain_list = [min(40, -snr_list[i]+energy_dB_list[0]-energy_dB_list[i]) for i in range(len(energy_dB_list))]
-        scale_srcs = [srcs[i] * np.power(10, (gain_list[i] / 20.)) for i in range(len(srcs))]
+        gain_list = [
+            min(40, -snr_list[i] + energy_dB_list[0] - energy_dB_list[i])
+            for i in range(len(energy_dB_list))
+        ]
+        scale_srcs = [
+            srcs[i] * np.power(10, (gain_list[i] / 20.0)) for i in range(len(srcs))
+        ]
         return scale_srcs, gain_list
 
     def align_audios(self, clean_srcs_list, add_noise, full_overlap, s1_first):
@@ -428,7 +553,7 @@ class OnlineSeparationDatasetAMI(Dataset):
         else:
             num_speech_srcs = len(clean_srcs_list)
             noise = None
-    
+
         if num_speech_srcs == 1:
             total_sample = num_samples[0]
             new_clean_srcs_list.append(clean_srcs_list[0])
@@ -448,51 +573,82 @@ class OnlineSeparationDatasetAMI(Dataset):
                         start_s1 = np.random.randint(low=0, high=num_samples[1])
                         start_s2 = 0
             total_sample = max(start_s1 + num_samples[0], start_s2 + num_samples[1])
-            s1, s2 = np.zeros(total_sample,), np.zeros(total_sample,)
-            s1[start_s1:start_s1 + num_samples[0]] = clean_srcs_list[0]
-            s2[start_s2:start_s2 + num_samples[1]] = clean_srcs_list[1]
+            s1, s2 = np.zeros(
+                total_sample,
+            ), np.zeros(
+                total_sample,
+            )
+            s1[start_s1 : start_s1 + num_samples[0]] = clean_srcs_list[0]
+            s2[start_s2 : start_s2 + num_samples[1]] = clean_srcs_list[1]
             new_clean_srcs_list.append(s1)
             new_clean_srcs_list.append(s2)
             start_sample = [start_s1, start_s2]
-    
+
         if add_noise:
             if noise.shape[0] <= total_sample:
                 noise = np.repeat(noise, int(total_sample / noise.shape[0]) + 1)
             start_noise = np.random.randint(low=0, high=noise.shape[0] - total_sample)
-            new_clean_srcs_list.append(noise[start_noise:start_noise + total_sample])
+            new_clean_srcs_list.append(noise[start_noise : start_noise + total_sample])
             start_sample.append(0)
         assert len(new_clean_srcs_list) == len(start_sample)
-    
+
         length_list = [src.shape[0] for src in new_clean_srcs_list]
         assert np.min(length_list) == np.max(length_list)
-        return new_clean_srcs_list, start_sample 
+        return new_clean_srcs_list, start_sample
 
     def mch_rir_conv(self, input_wav, mch_rir):
         input_wav = np.expand_dims(input_wav, axis=0)
         start_idx = np.argmax(mch_rir[0])
-        #start_idx = get_rir_start_sample(mch_rir)
-        #early_rir_samples = int(0.05 * 16000)
-        #end_idx_direct = min(start_idx + early_rir_samples, mch_rir.shape[1])
+        # start_idx = get_rir_start_sample(mch_rir)
+        # early_rir_samples = int(0.05 * 16000)
+        # end_idx_direct = min(start_idx + early_rir_samples, mch_rir.shape[1])
 
-        #mch_rir_early = mch_rir.copy()
-        #mch_rir_early[:, end_idx_direct:] = 0
-        
+        # mch_rir_early = mch_rir.copy()
+        # mch_rir_early[:, end_idx_direct:] = 0
+
         reverb_wav = signal.fftconvolve(input_wav, mch_rir, mode="full")
-        reverb_wav = reverb_wav[:, start_idx:start_idx + input_wav.shape[-1]]
-        #direct_wav = signal.fftconvolve(input_wav, mch_rir_early, mode="full")
-        #direct_wav = direct_wav[:, start_idx:start_idx + input_wav.shape[-1]]
-        #return reverb_wav, direct_wav
+        reverb_wav = reverb_wav[:, start_idx : start_idx + input_wav.shape[-1]]
+        # direct_wav = signal.fftconvolve(input_wav, mch_rir_early, mode="full")
+        # direct_wav = direct_wav[:, start_idx:start_idx + input_wav.shape[-1]]
+        # return reverb_wav, direct_wav
         return reverb_wav
 
     def __len__(self):
         return len(self.uttlist)
 
+    def get_audio_path(self, path):
+        if not os.path.exists(path):
+            # Data may be listed with the shared-storage root, while this
+            # machine stores the same relative tree under its scratch root.
+            # marker = "/CSPB/"  # TODO: Or marker from marc data, this on is adrian data
+            if "/CSPB/" in path and "meise" in path:
+                relative_path = path.rsplit("/CSPB/", 1)[1]
+                path = os.path.join(
+                    "/scratch/hpc-prf-nt1/deegen/data/CSPB", relative_path
+                )
+            elif "/cspb/data" in path and "deegen" in path:
+                relative_path = path.rsplit("/cspb/data/", 1)[1]
+                path = os.path.join(
+                    "/scratch/hpc-prf-nt1/deegen/data/CSPB", relative_path
+                )
+            else:
+                raise FileNotFoundError(f"Audio file not found: {path}")
+
+            if not os.path.exists(path):
+                relative_path = path.rsplit("/hpc-prf-nt1/", 1)[1]
+                path = os.path.join("/scratch/hpc-prf-nt2", relative_path)
+            return path
+        else:
+            return path
+
     def __getitem__(self, idx):
-        #print('-' * 80)
-        num_spk = np.random.randint(self.num_spk_range[0], self.num_spk_range[1]+1)
-        #print("num_spk", num_spk)
-        spk_list = np.random.choice(self.spklist, size=num_spk, replace=True, p=self.spkprob)
-        #print("spk_list", spk_list)
+        # print('-' * 80)
+        num_spk = np.random.randint(self.num_spk_range[0], self.num_spk_range[1] + 1)
+        # print("num_spk", num_spk)
+        spk_list = np.random.choice(
+            self.spklist, size=num_spk, replace=True, p=self.spkprob
+        )
+        # print("spk_list", spk_list)
         uttname_list = []
         for spk in spk_list:
             utt_dur_list = [self.reco2dur[utt] for utt in self.spk2utt[spk]]
@@ -502,18 +658,33 @@ class OnlineSeparationDatasetAMI(Dataset):
 
         clean_srcs_list, snr_list = [], []
         for i, utt in enumerate(uttname_list):
-            audio, _ = sf.read(self.utt2path[utt])
+            # print("utt", utt, "path", self.utt2path[utt])
+            path = self.utt2path[utt]
+            # if not os.path.exists(path):
+            #     path = self.get_audio_path(path)
+            #     print("Updated path for utt", utt, ":", path)
+            audio, _ = sf.read(path)
             duration = audio.shape[0] / 16000.0
             if duration <= self.crop_dur:
                 clean_srcs_list.append(audio)
-                snr_list.append(0 if i == 0 else np.random.uniform(self.sir_range[0], self.sir_range[1]))
+                snr_list.append(
+                    0
+                    if i == 0
+                    else np.random.uniform(self.sir_range[0], self.sir_range[1])
+                )
             else:
                 crop_len = np.random.uniform(low=3.0, high=10.0)
                 crop_len = round(crop_len, 2)
                 crop_sample = int(16000.0 * crop_len)
-                start_sample = np.random.randint(low=0, high=audio.shape[0]-crop_sample)
-                clean_srcs_list.append(audio[start_sample:start_sample + crop_sample])
-                snr_list.append(0 if i == 0 else np.random.uniform(self.sir_range[0], self.sir_range[1]))
+                start_sample = np.random.randint(
+                    low=0, high=audio.shape[0] - crop_sample
+                )
+                clean_srcs_list.append(audio[start_sample : start_sample + crop_sample])
+                snr_list.append(
+                    0
+                    if i == 0
+                    else np.random.uniform(self.sir_range[0], self.sir_range[1])
+                )
 
         if self.add_noise:
             # randomly select noise file
@@ -530,131 +701,149 @@ class OnlineSeparationDatasetAMI(Dataset):
             noise_crop_len = 20.0
             if noise_dur > noise_crop_len:
                 crop_sample = int(16000.0 * noise_crop_len)
-                start_sample = np.random.randint(low=0, high=noise.shape[0]-crop_sample)
-                noise = noise[start_sample:start_sample+crop_sample]
+                start_sample = np.random.randint(
+                    low=0, high=noise.shape[0] - crop_sample
+                )
+                noise = noise[start_sample : start_sample + crop_sample]
             clean_srcs_list.append(noise)
             snr_list.append(np.random.uniform(self.snr_range[0], self.snr_range[1]))
             uttname_list.append(noise_utt)
         assert len(clean_srcs_list) == len(snr_list)
-        #print("clean_srcs_list", [src.shape for src in clean_srcs_list])
-        #print("snr_list", snr_list)
-        #print("uttname_list", uttname_list)
+        # print("clean_srcs_list", [src.shape for src in clean_srcs_list])
+        # print("snr_list", snr_list)
+        # print("uttname_list", uttname_list)
 
         # Scale the audios according to the SNR
         clean_srcs_list, gain_list = self.scale_audios(clean_srcs_list, snr_list)
 
         # Decide the start time of each clean segments
-        clean_srcs_list_align, start_sample_list = self.align_audios(clean_srcs_list, add_noise=self.add_noise, full_overlap=self.full_overlap, s1_first=self.s1_first)
-        #print("clean_srcs_list_align", [src.shape for src in clean_srcs_list_align])
-        #print("idx", idx, "uttname_list", uttname_list)
+        clean_srcs_list_align, start_sample_list = self.align_audios(
+            clean_srcs_list,
+            add_noise=self.add_noise,
+            full_overlap=self.full_overlap,
+            s1_first=self.s1_first,
+        )
+        # print("clean_srcs_list_align", [src.shape for src in clean_srcs_list_align])
+        # print("idx", idx, "uttname_list", uttname_list)
 
-        #clean_srcs = np.stack(clean_srcs_list_align, 0)
-        #duration = clean_srcs_list_align[0].shape[0] / 16000.0
+        # clean_srcs = np.stack(clean_srcs_list_align, 0)
+        # duration = clean_srcs_list_align[0].shape[0] / 16000.0
 
         if self.add_reverb:
             RIR_file = np.random.choice(self.RIR_list)
             RIR_dict = np.load(RIR_file)
-            #print("RIR_file", RIR_file, "RIR_dict", RIR_dict)
-            RIR = RIR_dict['rir']
-            #print("RIR", RIR.shape)
+            # print("RIR_file", RIR_file, "RIR_dict", RIR_dict)
+            RIR = RIR_dict["rir"]
+            # print("RIR", RIR.shape)
 
-            #reverb_srcs_list, direct_srcs_list = [], []
+            # reverb_srcs_list, direct_srcs_list = [], []
             reverb_srcs_list = []
             for i in range(num_spk):
                 reverb_src = self.mch_rir_conv(clean_srcs_list_align[i], RIR[:, i, :])
                 reverb_srcs_list.append(reverb_src)
-                #reverb_src, direct_src = self.mch_rir_conv(clean_srcs_list_align[i], RIR[:, i, :])
-                #direct_srcs_list.append(direct_src)
+                # reverb_src, direct_src = self.mch_rir_conv(clean_srcs_list_align[i], RIR[:, i, :])
+                # direct_srcs_list.append(direct_src)
 
             if self.add_noise:
-                if self.noise_type == 'diffuse':
+                if self.noise_type == "diffuse":
                     diffuse = DiffuseNoise(snr=0, signal=clean_srcs_list_align[-1])
-                    noise = diffuse.generate_noise(RIR_dict['mic_pos'].T, 16000)
+                    noise = diffuse.generate_noise(RIR_dict["mic_pos"].T, 16000)
                     reverb_srcs_list.append(noise)
-                    #direct_srcs_list.append(noise)
-                elif self.noise_type == 'white':
-                    noise = np.random.randn(info_dict['mic_pos'].shape[0], clean_srcs_list_align[-1].shape[0])
+                    # direct_srcs_list.append(noise)
+                elif self.noise_type == "white":
+                    noise = np.random.randn(
+                        info_dict["mic_pos"].shape[0],
+                        clean_srcs_list_align[-1].shape[0],
+                    )
                     reverb_srcs_list.append(noise)
-                    #direct_srcs_list.append(noise)
-                elif self.noise_type == 'point':
-                    reverb_noise, direct_noise = mch_rir_conv(clean_srcs_list_align[num_spk], rir[:, num_spk, :], early_rir_samples)
+                    # direct_srcs_list.append(noise)
+                elif self.noise_type == "point":
+                    reverb_noise, direct_noise = mch_rir_conv(
+                        clean_srcs_list_align[num_spk],
+                        rir[:, num_spk, :],
+                        early_rir_samples,
+                    )
                     reverb_srcs_list.append(reverb_noise)
-                    #direct_srcs_list.append(direct_noise)
-                elif self.noise_type == 'none':
+                    # direct_srcs_list.append(direct_noise)
+                elif self.noise_type == "none":
                     noise = clean_srcs_list_align[-1]
                     noise = np.repeat(np.expand_dims(noise, 0), RIR.shape[0], axis=0)
                     reverb_srcs_list.append(noise)
-                    #direct_srcs_list.append(noise)
+                    # direct_srcs_list.append(noise)
                 else:
                     raise ValueError("Noise type undefined.")
 
-            #print("snr_list", snr_list)
-            #energy_dB_list = [self.compute_energy_dB(src) for src in reverb_srcs_list]
-            #print("energy_dB_list before reverb", energy_dB_list)
-            #energy_dB_list = [self.compute_energy_dB(src) for src in direct_srcs_list]
-            #print("energy_dB_list before direct", energy_dB_list)
-            #energy_dB_list = [self.compute_energy_dB(src) for src in clean_srcs_list_align]
-            #print("energy_dB_list before clean", energy_dB_list)
+            # print("snr_list", snr_list)
+            # energy_dB_list = [self.compute_energy_dB(src) for src in reverb_srcs_list]
+            # print("energy_dB_list before reverb", energy_dB_list)
+            # energy_dB_list = [self.compute_energy_dB(src) for src in direct_srcs_list]
+            # print("energy_dB_list before direct", energy_dB_list)
+            # energy_dB_list = [self.compute_energy_dB(src) for src in clean_srcs_list_align]
+            # print("energy_dB_list before clean", energy_dB_list)
 
-            #reverb_srcs_list, gain_list = self.scale_audios(reverb_srcs_list, snr_list)
-            #direct_srcs_list = [direct_srcs_list[i] * np.power(10, (gain_list[i] / 20.)) for i in range(len(gain_list))]
-            #clean_srcs_list_align = [clean_srcs_list_align[i] * np.power(10, (gain_list[i] / 20.)) for i in range(len(gain_list))]
+            # reverb_srcs_list, gain_list = self.scale_audios(reverb_srcs_list, snr_list)
+            # direct_srcs_list = [direct_srcs_list[i] * np.power(10, (gain_list[i] / 20.)) for i in range(len(gain_list))]
+            # clean_srcs_list_align = [clean_srcs_list_align[i] * np.power(10, (gain_list[i] / 20.)) for i in range(len(gain_list))]
 
-            #energy_dB_list = [self.compute_energy_dB(src) for src in reverb_srcs_list]
-            #print("energy_dB_list after reverb", energy_dB_list)
-            #energy_dB_list = [self.compute_energy_dB(src) for src in direct_srcs_list]
-            #print("energy_dB_list after direct", energy_dB_list)
-            #energy_dB_list = [self.compute_energy_dB(src) for src in clean_srcs_list_align]
-            #print("energy_dB_list after clean", energy_dB_list)
-            #snr = compute_snr(reverb_srcs_list[0], reverb_srcs_list[1])
-            #print("snr reverb", snr)
-            #snr = compute_snr(reverb_srcs_list[0], reverb_srcs_list[2])
-            #print("snr reverb", snr)
-            #snr = compute_snr(direct_srcs_list[0], direct_srcs_list[1])
-            #print("snr direct", snr)
-            #snr = compute_snr(direct_srcs_list[0], direct_srcs_list[2])
-            #print("snr direct", snr)
-            #snr = compute_snr(clean_srcs_list_align[0], clean_srcs_list_align[1])
-            #print("snr clean", snr)
-            #snr = compute_snr(clean_srcs_list_align[0], clean_srcs_list_align[2])
-            #print("snr clean", snr)
+            # energy_dB_list = [self.compute_energy_dB(src) for src in reverb_srcs_list]
+            # print("energy_dB_list after reverb", energy_dB_list)
+            # energy_dB_list = [self.compute_energy_dB(src) for src in direct_srcs_list]
+            # print("energy_dB_list after direct", energy_dB_list)
+            # energy_dB_list = [self.compute_energy_dB(src) for src in clean_srcs_list_align]
+            # print("energy_dB_list after clean", energy_dB_list)
+            # snr = compute_snr(reverb_srcs_list[0], reverb_srcs_list[1])
+            # print("snr reverb", snr)
+            # snr = compute_snr(reverb_srcs_list[0], reverb_srcs_list[2])
+            # print("snr reverb", snr)
+            # snr = compute_snr(direct_srcs_list[0], direct_srcs_list[1])
+            # print("snr direct", snr)
+            # snr = compute_snr(direct_srcs_list[0], direct_srcs_list[2])
+            # print("snr direct", snr)
+            # snr = compute_snr(clean_srcs_list_align[0], clean_srcs_list_align[1])
+            # print("snr clean", snr)
+            # snr = compute_snr(clean_srcs_list_align[0], clean_srcs_list_align[2])
+            # print("snr clean", snr)
 
             reverb_srcs = np.stack(reverb_srcs_list, 0)
-            #direct_srcs = np.stack(direct_srcs_list, 0) 
+            # direct_srcs = np.stack(direct_srcs_list, 0)
             clean_srcs = np.stack(clean_srcs_list_align, 0)
             mixture = np.sum(reverb_srcs, 0).transpose()
-            #print("reverb_srcs", reverb_srcs.shape)
-            #print("mixture", mixture.shape)
+            # print("reverb_srcs", reverb_srcs.shape)
+            # print("mixture", mixture.shape)
         else:
-            #print("snr_list", snr_list)
-            #energy_dB_list = [self.compute_energy_dB(src) for src in clean_srcs_list_align]
-            #print("energy_dB_list before", energy_dB_list)
-            #energy_dB_list = [self.compute_energy_dB(src) for src in clean_srcs_list_align]
-            #print("energy_dB_list after", energy_dB_list)
-            #snr = compute_snr(clean_srcs_list_align[0], clean_srcs_list_align[1])
-            #print("snr clean", snr)
+            # print("snr_list", snr_list)
+            # energy_dB_list = [self.compute_energy_dB(src) for src in clean_srcs_list_align]
+            # print("energy_dB_list before", energy_dB_list)
+            # energy_dB_list = [self.compute_energy_dB(src) for src in clean_srcs_list_align]
+            # print("energy_dB_list after", energy_dB_list)
+            # snr = compute_snr(clean_srcs_list_align[0], clean_srcs_list_align[1])
+            # print("snr clean", snr)
             ##snr = compute_snr(clean_srcs_list_align[0], clean_srcs_list_align[2])
-            #print("snr clean", snr)
-            clean_srcs_list_align, gain_list = self.scale_audios(clean_srcs_list_align, snr_list)
+            # print("snr clean", snr)
+            clean_srcs_list_align, gain_list = self.scale_audios(
+                clean_srcs_list_align, snr_list
+            )
             clean_srcs = np.stack(clean_srcs_list_align, 0)
             mixture = np.sum(clean_srcs, 0)
 
         if self.normalize:
-            #max_sample = max(np.max(np.abs(mixture)), np.max(np.abs(clean_srcs)), np.max(np.abs(direct_srcs))) + 1e-12
-            max_sample = max(np.max(np.abs(mixture)), np.max(np.abs(clean_srcs))) + 1e-12
+            # max_sample = max(np.max(np.abs(mixture)), np.max(np.abs(clean_srcs)), np.max(np.abs(direct_srcs))) + 1e-12
+            max_sample = (
+                max(np.max(np.abs(mixture)), np.max(np.abs(clean_srcs))) + 1e-12
+            )
             clean_srcs = clean_srcs / max_sample
-            #direct_srcs = direct_srcs / max_sample
+            # direct_srcs = direct_srcs / max_sample
             mixture = mixture / max_sample
-        #print("np.max(np.abs(mixture))", np.max(np.abs(mixture)))
-        #print("self.noise_type", self.noise_type)
-        #print("reverb_srcs", reverb_srcs.shape)
-        #print("direct_srcs", direct_srcs.shape)
-        #print("clean_srcs", clean_srcs.shape)
+        # print("np.max(np.abs(mixture))", np.max(np.abs(mixture)))
+        # print("self.noise_type", self.noise_type)
+        # print("reverb_srcs", reverb_srcs.shape)
+        # print("direct_srcs", direct_srcs.shape)
+        # print("clean_srcs", clean_srcs.shape)
 
         src_audio = mixture
-        if self.target == 'clean':
+        if self.target == "clean":
             tgt_audio = clean_srcs[:num_spk, :]
-        elif self.target == 'direct':
+        elif self.target == "direct":
             tgt_audio = direct_srcs[:num_spk, self.ref_channel, :]
 
         if len(src_audio.shape) == 2:
@@ -669,66 +858,92 @@ class OnlineSeparationDatasetAMI(Dataset):
 
         if self.chunk_size > 0:
             if self.chunk_size < num_samples:
-                start_sample = np.random.randint(low=0, high=num_samples-self.chunk_size)
-                #print("idx", idx, "uttname_list", "_".join(uttname_list), "snr_list", snr_list, "start_sample_list", start_sample_list, "start_sample", start_sample)
-                tgt_audio = tgt_audio[:, start_sample:start_sample+self.chunk_size]
-                src_audio = src_audio[start_sample:start_sample+self.chunk_size]
+                start_sample = np.random.randint(
+                    low=0, high=num_samples - self.chunk_size
+                )
+                # print("idx", idx, "uttname_list", "_".join(uttname_list), "snr_list", snr_list, "start_sample_list", start_sample_list, "start_sample", start_sample)
+                tgt_audio = tgt_audio[:, start_sample : start_sample + self.chunk_size]
+                src_audio = src_audio[start_sample : start_sample + self.chunk_size]
             else:
-                tgt_audio = np.pad(tgt_audio, [(0, 0), (0, self.chunk_size - num_samples)])
+                tgt_audio = np.pad(
+                    tgt_audio, [(0, 0), (0, self.chunk_size - num_samples)]
+                )
                 if len(src_audio.shape) == 2:
-                    src_audio = np.pad(src_audio, [(0, self.chunk_size - num_samples), (0, 0)])
+                    src_audio = np.pad(
+                        src_audio, [(0, self.chunk_size - num_samples), (0, 0)]
+                    )
                 elif len(src_audio.shape) == 1:
                     src_audio = np.pad(src_audio, (0, self.chunk_size - num_samples))
 
         src_audio = np.transpose(src_audio)
-        #print("src_audio", src_audio.shape)
-        #print("tgt_audio", tgt_audio.shape)
-        #print("uttname_list", uttname_list)
-        return src_audio, tgt_audio, '_'.join(uttname_list)
+        # print("src_audio", src_audio.shape)
+        # print("tgt_audio", tgt_audio.shape)
+        # print("uttname_list", uttname_list)
+        return src_audio, tgt_audio, "_".join(uttname_list)
 
     def collate_fn(self, batch):
         sorted_batch = sorted(batch, key=lambda x: -x[1].shape[0])
         bs = len(sorted_batch)
-        src_audios = torch.stack([torch.from_numpy(sorted_batch[i][0]).float() for i in range(bs)], 0)
-        tgt_audios = torch.stack([torch.from_numpy(sorted_batch[i][1]).float() for i in range(bs)], 0)
+        src_audios = torch.stack(
+            [torch.from_numpy(sorted_batch[i][0]).float() for i in range(bs)], 0
+        )
+        tgt_audios = torch.stack(
+            [torch.from_numpy(sorted_batch[i][1]).float() for i in range(bs)], 0
+        )
         uttname_list = [sorted_batch[i][2] for i in range(bs)]
         src_stft = torch.stft(
-                src_audios.view(-1, src_audios.size(-1)),
-                self.n_fft,
-                hop_length=self.hop_length,
-                win_length=self.win_length,
-                window=torch.hann_window(self.win_length).to(src_audios.device),
-                return_complex=True
-            )
-        src_stft = (src_stft.view(bs, -1, src_stft.size(1), src_stft.size(2))).permute(0,1,3,2)
+            src_audios.view(-1, src_audios.size(-1)),
+            self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=torch.hann_window(self.win_length).to(src_audios.device),
+            return_complex=True,
+        )
+        src_stft = (src_stft.view(bs, -1, src_stft.size(1), src_stft.size(2))).permute(
+            0, 1, 3, 2
+        )
         src_stft_mag = torch.abs(src_stft) + 1e-10
         src_stft_phase = src_stft / src_stft_mag
-        
+
         tgt_stft = torch.stft(
-                tgt_audios.view(-1, tgt_audios.size(-1)),
-                self.n_fft,
-                hop_length=self.hop_length,
-                win_length=self.win_length,
-                window=torch.hann_window(self.win_length).to(tgt_audios.device),
-                return_complex=True
-            )
-        tgt_stft = (tgt_stft.view(bs, -1, tgt_stft.size(1), tgt_stft.size(2))).permute(0,1,3,2)
+            tgt_audios.view(-1, tgt_audios.size(-1)),
+            self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=torch.hann_window(self.win_length).to(tgt_audios.device),
+            return_complex=True,
+        )
+        tgt_stft = (tgt_stft.view(bs, -1, tgt_stft.size(1), tgt_stft.size(2))).permute(
+            0, 1, 3, 2
+        )
         tgt_stft_mag = torch.abs(tgt_stft) + 1e-10
         tgt_stft_phase = tgt_stft / tgt_stft_mag
 
-        return src_audios, src_audios, tgt_audios, src_stft_mag, tgt_stft_mag, src_stft_phase, tgt_stft_phase, uttname_list
+        return (
+            src_audios,
+            src_audios,
+            tgt_audios,
+            src_stft_mag,
+            tgt_stft_mag,
+            src_stft_phase,
+            tgt_stft_phase,
+            uttname_list,
+        )
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     data_dir = "/export/c02/hzili1/datasets/s3prl_csp/downstream/sep_ami/2spk_reverb_diffuse/MDM/dev"
     rate = 16000
-    src_cond = 'wav'
-    tgt_conds = 's1,s2'
+    src_cond = "wav"
+    tgt_conds = "s1,s2"
     channel = "5,3,0,7"
     batch_size = 3
     chunk_size = 4.0
-    dataset = SeparationDataset(data_dir, rate, src_cond, tgt_conds, channel, chunk_size=chunk_size)
+    dataset = SeparationDataset(
+        data_dir, rate, src_cond, tgt_conds, channel, chunk_size=chunk_size
+    )
 
-    #for i, v in enumerate(dataset):
+    # for i, v in enumerate(dataset):
     #    src_audio, tgt_audio, mix_audio, uttname = v
     #    print('-' * 80)
     #    print("src_audio", src_audio.shape)
@@ -738,11 +953,26 @@ if __name__ == '__main__':
     #    print(np.array_equal(mix_audio, src_audio[2]))
     #    raise
 
-    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=1, collate_fn=dataset.collate_fn)
+    dataloader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=1,
+        collate_fn=dataset.collate_fn,
+    )
 
     for i, v in enumerate(dataloader):
-        src_audios, mix_audios, tgt_audios, src_stft_mag, tgt_stft_mag, src_stft_phase, tgt_stft_phase, uttname_list = v
-        print('-' * 80)
+        (
+            src_audios,
+            mix_audios,
+            tgt_audios,
+            src_stft_mag,
+            tgt_stft_mag,
+            src_stft_phase,
+            tgt_stft_phase,
+            uttname_list,
+        ) = v
+        print("-" * 80)
         print("src_audios", src_audios.shape)
         print("mix_audios", mix_audios.shape)
         print("tgt_audios", tgt_audios.shape)
@@ -755,7 +985,7 @@ if __name__ == '__main__':
             break
     raise
 
-    #for i, v in enumerate(dataset):
+    # for i, v in enumerate(dataset):
     #    src_audio, tgt_audio, uttname = v
     #    print('-' * 80)
     #    print("src_audio", src_audio.shape)
@@ -764,11 +994,11 @@ if __name__ == '__main__':
     #    if i >= 3:
     #        break
 
-    #data_dir = '/data/lgarci27/hzili1/workspace/s3prl_csp/s3prl/downstream/sep_ami/data/ami/dev_mdm8_utt_group'
-    #rate = 16000
-    #channel = "0,1,2"
-    #dataset = SeparationDatasetUttGroup(data_dir, rate=rate, channel=channel)
-    #for i, v in enumerate(dataset):
+    # data_dir = '/data/lgarci27/hzili1/workspace/s3prl_csp/s3prl/downstream/sep_ami/data/ami/dev_mdm8_utt_group'
+    # rate = 16000
+    # channel = "0,1,2"
+    # dataset = SeparationDatasetUttGroup(data_dir, rate=rate, channel=channel)
+    # for i, v in enumerate(dataset):
     #    audio, textlist, uttname = v
     #    print(uttname, audio.shape, textlist)
     #    if i >= 2:
@@ -776,11 +1006,11 @@ if __name__ == '__main__':
 
     random.seed(7)
     np.random.seed(7)
-    data_dir = '/data/lgarci27/hzili1/workspace/s3prl_csp/s3prl/downstream/sep_ami/data/ami/dev_ihm_clean_filter'
+    data_dir = "/data/lgarci27/hzili1/workspace/s3prl_csp/s3prl/downstream/sep_ami/data/ami/dev_ihm_clean_filter"
     add_reverb = True
-    RIR_dir = '/data/lgarci27/hzili1/workspace/s3prl_csp/s3prl/downstream/sep_ami/data/ami/AMI_RIRs_3srcs/dev'
+    RIR_dir = "/data/lgarci27/hzili1/workspace/s3prl_csp/s3prl/downstream/sep_ami/data/ami/AMI_RIRs_3srcs/dev"
     add_noise = True
-    noise_scp_file = '/data/lgarci27/hzili1/datasets/wham_noise/cv.scp'
+    noise_scp_file = "/data/lgarci27/hzili1/datasets/wham_noise/cv.scp"
     full_overlap = False
     s1_first = False
     max_num_spk = 2
@@ -790,7 +1020,7 @@ if __name__ == '__main__':
     min_snr = 5
     max_snr = 20
     rate = 16000
-    channel = '0'
+    channel = "0"
     n_fft = 512
     hop_length = 160
     win_length = 400
@@ -798,34 +1028,34 @@ if __name__ == '__main__':
     normalize = True
 
     dataset = OnlineSeparationDatasetAMI(
-            data_dir,
-            add_reverb=add_reverb,
-            RIR_dir=RIR_dir,
-            add_noise=add_noise,
-            noise_scp_file=noise_scp_file,
-            full_overlap=full_overlap,
-            s1_first=s1_first,
-            crop_dur=10.0,
-            max_num_spk=max_num_spk,
-            min_num_spk=min_num_spk,
-            min_sir=min_sir,
-            max_sir=max_sir,
-            min_snr=min_snr,
-            max_snr=max_snr,
-            rate=rate,
-            channel=channel,
-            n_fft=n_fft,
-            hop_length=hop_length,
-            win_length=win_length,
-            chunk_size=chunk_size,
-            normalize=normalize,
-        )
+        data_dir,
+        add_reverb=add_reverb,
+        RIR_dir=RIR_dir,
+        add_noise=add_noise,
+        noise_scp_file=noise_scp_file,
+        full_overlap=full_overlap,
+        s1_first=s1_first,
+        crop_dur=10.0,
+        max_num_spk=max_num_spk,
+        min_num_spk=min_num_spk,
+        min_sir=min_sir,
+        max_sir=max_sir,
+        min_snr=min_snr,
+        max_snr=max_snr,
+        rate=rate,
+        channel=channel,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        win_length=win_length,
+        chunk_size=chunk_size,
+        normalize=normalize,
+    )
     for i, v in enumerate(dataset):
-        print('-' * 80)
+        print("-" * 80)
         print(i, v)
         if i == 2:
             break
-    #dataloader = DataLoader(
+    # dataloader = DataLoader(
     #        dataset,
     #        batch_size=32,
     #        shuffle=True,
@@ -834,8 +1064,8 @@ if __name__ == '__main__':
     #        pin_memory=True,
     #        collate_fn=dataset.collate_fn,
     #    )
-    #for i, v in enumerate(dataloader):
+    # for i, v in enumerate(dataloader):
     #    print("{}/{}".format(i, len(dataloader)))
-    #print('-' * 80)
-    #for i, v in enumerate(dataloader):
+    # print('-' * 80)
+    # for i, v in enumerate(dataloader):
     #    print("{}/{}".format(i, len(dataloader)))
