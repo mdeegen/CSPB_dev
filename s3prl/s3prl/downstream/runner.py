@@ -23,7 +23,12 @@ from s3prl.optimizers import get_optimizer
 from s3prl.schedulers import get_scheduler
 from s3prl.upstream.interfaces import Featurizer
 from s3prl.utility.helper import is_leader_process, get_model_state, show, defaultdict
-from diarizen.models.eend.model_wavlm_conformer_gcc_solo_cspb import Model as encoder_model
+from diarizen.models.eend.model_wavlm_conformer_gcc_solo_cspb import (
+    Model as encoder_model,
+)
+
+import paderbox as pb
+from diarizen.spatial_features.gcc_phat import get_gcc_for_all_channel_pairs_torch
 
 # from huggingface_hub import HfApi, HfFolder, Repository
 
@@ -100,18 +105,31 @@ class Runner:
             else {}
         )
 
+        self.condition = self.config["downstream_expert"].get("condition", False)
+        self.encoder_model = self.config["downstream_expert"].get(
+            "encoder_model", False
+        )
+        self.spatial_conditioned = self.config["downstream_expert"].get(
+            "spatial_conditioned", False
+        )
+        print(
+            "[Runner] - Encoder model is {}".format(
+                "enabled" if self.encoder_model else "disabled"
+            )
+        )
+        model_path = self.config["downstream_expert"].get("condition_model_path", None)
+        print(
+            f"[Runner] - Conditioning model is {'enabled' if self.condition else 'disabled'}"
+        )
 
         self.upstream = self._get_upstream()  # get e.g. wavlm
         self.featurizer = self._get_featurizer()  #  get feature extractor for wavlm?
         self.downstream = self._get_downstream()
 
-        self.condition = self.config["downstream_expert"].get("condition", False)
-        self.encoder_model = self.config["downstream_expert"].get("encoder_model", False)
-        model_path = self.config["downstream_expert"].get("condition_model_path", None)
-        print(f"[Runner] - Conditioning model is {'enabled' if self.condition else 'disabled'}")
-        
         if self.condition:
-            self.conditioning = self._get_conditioning(model_path=model_path)  # get conditioning model if any
+            self.conditioning = self._get_conditioning(
+                model_path=model_path
+            )  # get conditioning model if any
 
             self.all_entries = [
                 self.upstream,
@@ -251,7 +269,7 @@ class Runner:
             weights_only=True,
         )
         model.load_state_dict(state_dict)
-        model = model.to(self.args.device)        
+        model = model.to(self.args.device)
 
         return self._init_model(
             model=model,
@@ -260,9 +278,14 @@ class Runner:
         )
 
     def _get_downstream(self):
-        expert = importlib.import_module(
-            f"s3prl.downstream.{self.args.downstream}.expert"
-        )
+        if not self.encoder_model and not self.spatial_conditioned:
+            expert = importlib.import_module(
+                f"s3prl.downstream.{self.args.downstream}.expert"
+            )
+        elif self.encoder_model or self.spatial_conditioned:
+            expert = importlib.import_module(
+                f"s3prl.downstream.{self.args.downstream}.expert_encoder"
+            )
         Downstream = getattr(expert, "DownstreamExpert")
 
         model = Downstream(
@@ -302,12 +325,15 @@ class Runner:
         # trainable parameters and train/eval mode
         trainable_models = []
         trainable_paras = []
+        # Adding models
         for entry in self.all_entries:
             if entry.trainable:
+                print(f"[Runner] - {entry.name} is trainable")
                 entry.model.train().to(self.args.device)
                 trainable_models.append(entry.model)
                 trainable_paras += list(entry.model.parameters())
             else:
+                print(f"[Runner] - {entry.name} is frozen")
                 entry.model.eval()
 
         # set amp
@@ -352,12 +378,11 @@ class Runner:
         records = defaultdict(list)
         epoch = self.init_ckpt.get("Epoch", 0)
         train_split = self.config["runner"].get("train_dataloader", "train")
-        torch.cuda.memory._record_memory_history(
-            max_entries=100000
-        )
+        # torch.cuda.memory._record_memory_history(max_entries=100000)
 
         while pbar.n < pbar.total:
             try:
+                # TODO: Data loading depends on the downstream model, so we need to handle it carefully
                 dataloader = self.downstream.model.get_dataloader(
                     train_split, epoch=epoch
                 )
@@ -374,6 +399,15 @@ class Runner:
             for batch_id, (wavs, *others) in enumerate(
                 tqdm(dataloader, dynamic_ncols=True, desc="train", file=tqdm_file)
             ):
+                if batch_id == 0:
+                    print(
+                        f"[Runner] - Batch {batch_id} loaded with {len(wavs)} wavs and {len(others)} others"
+                    )
+                    for i, other in enumerate(others):
+                        print(
+                            f"  - Other {i}: {type(other[i])} with shape {other[i].shape if hasattr(other[i], 'shape') else 'N/A'}"
+                        )
+
                 # try/except block for forward/backward
                 try:
                     if pbar.n >= pbar.total:
@@ -381,68 +415,93 @@ class Runner:
                     global_step = pbar.n + 1
                     # TODO: Get gcc features from wav or in dataset
                     wavs = [torch.FloatTensor(wav).to(self.args.device) for wav in wavs]
-                    wavlm_wavs = [
-                        wav[:, 0] if wav.dim() == 2 else wav
-                        for wav in wavs
-                    ]
-                    
+                    wavlm_wavs = [wav[:, 0] if wav.dim() == 2 else wav for wav in wavs]
+
                     with torch.cuda.amp.autocast(enabled=amp):
-                        if self.upstream.trainable:
-                            features = self.upstream.model(wavlm_wavs)
-                        else:
-                            with torch.no_grad():
+                        # TODO: Using upstream not possible when training encoder?
+                        if not self.encoder_model:
+                            if self.upstream.trainable:
                                 features = self.upstream.model(wavlm_wavs)
-                        features = self.featurizer.model(wavlm_wavs, features)
+                            else:
+                                with torch.no_grad():
+                                    features = self.upstream.model(wavlm_wavs)
+                            # refines features, e.g. by selecting layers, normalizing, etc.
+                            features = self.featurizer.model(wavlm_wavs, features)
 
-                        if specaug:
-                            features, _ = specaug(features)
+                            if specaug:
+                                features, _ = specaug(features)
 
-                        try:
-                            torch.cuda.memory._dump_snapshot(f"/net/vol/deegen/tmp/{batch_id}.pickle")
-                        except Exception as e:
-                            logger.error(f"Failed to capture memory snapshot {e}")
-                        
+                        # try:
+                        #     torch.cuda.memory._dump_snapshot(
+                        #         f"/net/vol/deegen/tmp/{batch_id}.pickle"
+                        #     )
+                        # except Exception as e:
+                        #     logger.error(f"Failed to capture memory snapshot {e}")
+
+                        # Option for encoder model or conditioning system
                         if self.condition or self.encoder_model:
                             spatial_features = others[-1]
-                            spatial_features = torch.stack(
-                                [x.to(torch.complex64) for x in spatial_features],
-                                dim=0,
-                            ).to(self.args.device)
+                            # spatial_features = torch.stack(
+                            #     [x.to(torch.complex64) for x in spatial_features],
+                            #     dim=0,
+                            # ).to(self.args.device)
+                            spatial_features = [
+                                x.to(self.args.device) for x in spatial_features
+                            ]
+
                             if self.condition:
-                                cond = self.conditioning.model(wavs, gcc_features=spatial_features)
-                                loss = self.downstream.model(
-                                    train_split,
-                                    features,
-                                    labels=others[0], 
-                                    lengths=others[1],
-                                    rec_id=others[2],
-                                    cond=cond,
-                                    records=records,
+                                cond = self.conditioning.model(
+                                    wavs, gcc_features=spatial_features
                                 )
-                            elif self.encoder_model:
                                 loss = self.downstream.model(
                                     train_split,
                                     features,
                                     labels=others[0],
                                     lengths=others[1],
                                     rec_id=others[2],
-                                    spatial_features=spatial_features,
+                                    cond=cond,
                                     records=records,
                                 )
-                            try:
-                                torch.cuda.memory._dump_snapshot(f"/net/vol/deegen/tmp/{batch_id}_222.pickle")
-                            except Exception as e:
-                                logger.error(f"Failed to capture memory snapshot {e}")
+                            elif self.encoder_model:
+                                # prediction = self.encoder.model(
+                                loss = self.downstream.model(
+                                    train_split,
+                                    features=spatial_features,
+                                    labels=others[0],
+                                    # lengths=others[1],
+                                    filenames=others[1],
+                                    records=records,
+                                    # gcc_features=spatial_features,
+                                )
+
+                            # try:
+                            #     torch.cuda.memory._dump_snapshot(
+                            #         f"/net/vol/deegen/tmp/{batch_id}_222.pickle"
+                            #     )
+                            # except Exception as e:
+                            #     logger.error(f"Failed to capture memory snapshot {e}")
                         else:
-                            loss = self.downstream.model(
-                                train_split,
-                                features,
-                                *others,
-                                records=records,
-                            )
+                            if self.spatial_conditioned:
+                                loss = self.downstream.model(
+                                    train_split,
+                                    features,
+                                    labels=others[0],
+                                    filenames=others[1],
+                                    spatial_features=[
+                                        x.to(self.args.device) for x in others[2]
+                                    ],
+                                    records=records,
+                                )
+                            else:
+                                loss = self.downstream.model(
+                                    train_split,
+                                    features,
+                                    *others,
+                                    records=records,
+                                )
 
                         # Stop recording memory snapshot history.
-                        torch.cuda.memory._record_memory_history(enabled=None)
+                        # torch.cuda.memory._record_memory_history(enabled=None)
                     batch_ids.append(batch_id)
 
                     gradient_accumulate_steps = self.config["runner"].get(
@@ -495,13 +554,32 @@ class Runner:
                 if scheduler:
                     scheduler.step()
 
+                # evaluation and save checkpoint
+                save_names = []
+                eval_step = global_step % self.config["runner"]["eval_step"] == 0
+
+                # # # TODO: REMOVE
+                # eval_step = True  # For debugging
+
+                if eval_step and torch.distributed.is_initialized():
+                    torch.distributed.barrier()
+
+                if eval_step and is_leader_process():
+                    for split in self.config["runner"]["eval_dataloaders"]:
+                        save_names += self.evaluate(split, logger, global_step)
+
+                if eval_step and torch.distributed.is_initialized():
+                    torch.distributed.barrier()
+
                 if not is_leader_process():
                     batch_ids = []
                     records = defaultdict(list)
+                    pbar.update(1)
                     continue
 
                 # logging
                 if global_step % self.config["runner"]["log_step"] == 0:
+                    # TODO: uses downstream model
                     self.downstream.model.log_records(
                         train_split,
                         records=records,
@@ -512,13 +590,6 @@ class Runner:
                     )
                     batch_ids = []
                     records = defaultdict(list)
-
-                # evaluation and save checkpoint
-                save_names = []
-
-                if global_step % self.config["runner"]["eval_step"] == 0:
-                    for split in self.config["runner"]["eval_dataloaders"]:
-                        save_names += self.evaluate(split, logger, global_step)
 
                 if global_step % self.config["runner"]["save_step"] == 0:
 
@@ -598,8 +669,27 @@ class Runner:
             trainings.append(entry.model.training)
             entry.model.eval()
 
+        # Evaluate the underlying module on rank 0. Calling a DDP wrapper from
+        # only one rank can introduce buffer-synchronization collectives that
+        # conflict with the barriers used by the other ranks.
+        downstream_model = (
+            self.downstream.model.module
+            if isinstance(self.downstream.model, DDP)
+            else self.downstream.model
+        )
+        upstream_model = (
+            self.upstream.model.module
+            if isinstance(self.upstream.model, DDP)
+            else self.upstream.model
+        )
+
+        featurizer_model = (
+            self.featurizer.model.module
+            if isinstance(self.featurizer.model, DDP)
+            else self.featurizer.model
+        )
         # prepare data
-        dataloader = self.downstream.model.get_dataloader(split)
+        dataloader = downstream_model.get_dataloader(split)
         evaluate_ratio = float(self.config["runner"].get("evaluate_ratio", 1))
         evaluate_steps = round(len(dataloader) * evaluate_ratio)
 
@@ -608,41 +698,110 @@ class Runner:
         for batch_id, (wavs, *others) in enumerate(
             tqdm(dataloader, dynamic_ncols=True, desc=split, total=evaluate_steps)
         ):
+            # TODO: Eval steps adapt when train dataset larger
             if batch_id > evaluate_steps:
                 break
 
             wavs = [torch.FloatTensor(wav).to(self.args.device) for wav in wavs]
-
+            wavlm_wavs = [wav[:, 0] if wav.dim() == 2 else wav for wav in wavs]
             with torch.no_grad():
-                try:
-                    features = self.upstream.model(wavs)
-                except RuntimeError as e:
-                    # some segmenst are too short and kernel size error would be creadted by ipstream model
-                    print("Wav len", len(wavs), "padding...", flush=True)#, np.array(wavs).shape)
-                    wavs[0] = torch.nn.functional.pad(wavs[0], (0, 320), mode='constant', value=0) # add 1s of silence
-                    features = self.upstream.model(wavs)
-                features = self.featurizer.model(wavs, features)
-                self.downstream.model(
-                    split,
-                    features, *others,
-                    records = records,
-                    batch_id = batch_id,
-                )
+                if not self.encoder_model:
+                    try:
+                        features = upstream_model(wavlm_wavs)
+                    except RuntimeError:
+                        print("Wav len", len(wavlm_wavs), "padding...", flush=True)
+                        wavlm_wavs[0] = torch.nn.functional.pad(
+                            wavlm_wavs[0],
+                            (0, 320),
+                            mode="constant",
+                            value=0,
+                        )
+                        features = upstream_model(wavlm_wavs)
+
+                    features = featurizer_model(
+                        wavlm_wavs,
+                        features,
+                    )
+                    if hasattr(downstream_model, "spatial_encoder"):
+                        downstream_model(
+                            split,
+                            features,
+                            labels=others[0],
+                            filenames=others[1],
+                            spatial_features=[
+                                x.to(self.args.device) for x in others[2]
+                            ],
+                            records=records,
+                            batch_id=batch_id,
+                        )
+                    else:
+                        downstream_model(
+                            split,
+                            features,
+                            *others,
+                            records=records,
+                            batch_id=batch_id,
+                        )
+                elif self.encoder_model:
+                    spatial_features = others[-1]
+                    spatial_features = [
+                        x.to(self.args.device) for x in spatial_features
+                    ]
+                    try:
+                        downstream_model(
+                            split,
+                            features=spatial_features,
+                            labels=others[0],
+                            filenames=others[1],
+                            records=records,
+                            batch_id=batch_id,
+                        )
+                    except RuntimeError as e:
+                        # some segmenst are too short and kernel size error would be creadted by ipstream model
+                        print(
+                            "spatial_features len",
+                            len(spatial_features),
+                            "skipping...",
+                            flush=True,
+                        )  # , np.array(wavs).shape)
+                        # spatial_features[0] = torch.nn.functional.pad(
+                        #     spatial_features[0],
+                        #     (0, 0, 0, 0, 0, 1, 0, 0),
+                        #     mode="constant",
+                        #     value=0,
+                        # )
+                        continue
+                        self.downstream.model(
+                            split,
+                            features=spatial_features,
+                            labels=others[0],
+                            filenames=others[1],
+                            records=records,
+                            batch_id=batch_id,
+                        )
+                    # self.downstream.model(
+                    #     split,
+                    #     features=spatial_features,
+                    #     labels=others[0],
+                    #     filenames=others[1],
+                    #     records=records,
+                    #     batch_id=batch_id,
+                    # )
                 batch_ids.append(batch_id)
 
-#            with torch.no_grad():
-#                features = self.upstream.model(wavs)
-#                features = self.featurizer.model(wavs, features)
-#                self.downstream.model(
-#                    split,
-#                    features,
-#                    *others,
-#                    records=records,
-#                    batch_id=batch_id,
-#                )
-#                batch_ids.append(batch_id)
+        #            with torch.no_grad():
+        #                features = self.upstream.model(wavs)
+        #                features = self.featurizer.model(wavs, features)
+        #                self.downstream.model(
+        #                    split,
+        #                    features,
+        #                    *others,
+        #                    records=records,
+        #                    batch_id=batch_id,
+        #                )
+        #                batch_ids.append(batch_id)
 
-        save_names = self.downstream.model.log_records(
+        save_names = downstream_model.log_records(
             split,
             records=records,
             logger=logger,
@@ -678,15 +837,32 @@ class Runner:
         else:
             wav, sr = torchaudio.load(str(filepath))
             assert sr == SAMPLE_RATE, sr
-        wavs = [wav.view(-1).to(self.args.device)]
+        if self.encoder_model or hasattr(self.downstream.model, "spatial_encoder"):
+            spatial_features = self.compute_gcc_features(
+                wav.transpose(1, 0)
+            )  # (channels, samples)
+            spatial_features = spatial_features.to(torch.complex64)
+            spatial_features = [x.to(self.args.device) for x in spatial_features]
+
+        else:
+            wavs = [wav.view(-1).to(self.args.device)]
 
         for entry in self.all_entries:
             entry.model.eval()
 
         with torch.no_grad():
-            features = self.upstream.model(wavs)
-            features = self.featurizer.model(wavs, features)
-            self.downstream.model.inference(features, [filename])
+            if not self.encoder_model:
+                features = self.upstream.model(wavs)
+                features = self.featurizer.model(wavs, features)
+                if self.spatial_conditioned:
+                    self.downstream.model.inference(
+                        features, [filename], spatial_features
+                    )
+                else:
+                    self.downstream.model.inference(features, [filename])
+
+            elif self.encoder_model:
+                self.downstream.model.inference(spatial_features, [filename])
 
     def push_to_huggingface_hub(self):
         """Creates a downstream repository on the Hub and pushes training artifacts to it."""
@@ -770,3 +946,82 @@ class Runner:
         print("[Runner] - Pushing model files to the Hub ...")
         model_repo.push_to_hub()
         print("[Runner] - Training run complete!")
+
+    def compute_gcc_features(self, audio):
+
+        apply_ifft = False
+        fmin = 125
+        fmax = 3500
+        fft_size = 1024
+        k_min = int(np.round(fmin / (self.sample_rate / 2) * (fft_size // 2 + 1)))
+        k_max = int(np.round(fmax / (self.sample_rate / 2) * (fft_size // 2 + 1)))
+        # gcc_features = gcc_features[:, :, k_min:k_max]   # 216 freq bins long
+
+        data_pad = self.pad_data(audio, size=fft_size)
+        # print(
+        #     f"[ASRDataset] - Padded audio shape: {data_pad.shape} (original: {audio.shape})"
+        # )
+        sigs_stft = pb.transform.stft(
+            data_pad[0], size=fft_size, shift=320, pad=False, fading=False
+        )
+        magnitude = torch.from_numpy(
+            np.abs(sigs_stft)[:, k_min:k_max]
+        )  # (frames, freq))
+        gcc_features = self.compute_gcc(
+            data_pad,
+            frame_size_gcc=fft_size,
+            frame_shift_gcc=320,
+            f_max_gcc=fmax,
+            f_min=fmin,
+            apply_ifft=apply_ifft,
+        )
+
+        if magnitude is not None:
+            gcc_features = torch.concat([gcc_features, magnitude[:, None, :]], dim=1)
+
+        return gcc_features
+
+    def compute_gcc(
+        self,
+        waveforms_mc,
+        frame_size_gcc=4096,
+        frame_shift_gcc=311,
+        avg_len_gcc=4,
+        search_range_gcc=10,
+        f_max_gcc=None,
+        f_min=125,
+        apply_ifft=True,
+    ):
+        """
+        Compute GCC features from multichannel waveforms.
+        returns:
+            batch_gcc_features: (batch, frame, channel, channel, search_range)
+        """
+        # TODO: try different stft values for better gcc but need fit frames of WAVLM
+        sigs_stft = pb.transform.stft(
+            waveforms_mc, frame_size_gcc, frame_shift_gcc, pad=False, fading=False
+        )
+        sigs_stft = torch.from_numpy(sigs_stft)  # (frames, channels, freq)
+        gcc_features = get_gcc_for_all_channel_pairs_torch(
+            sigs_stft, f_min=f_min, f_max=f_max_gcc, apply_ifft=apply_ifft
+        )
+        return gcc_features
+
+    def get_num_frames(self, L, n_fft, hop):
+        return math.floor((L - n_fft) / hop) + 1
+
+    def pad_data(self, data, size=4096):
+        L = data.shape[-1]
+        n_fft_wavlm = 400
+        hop = 320
+        N_ref = self.get_num_frames(L, n_fft_wavlm, hop)
+
+        n_fft_big = size
+        N_big = self.get_num_frames(L, n_fft_big, hop)
+
+        L_target = (N_ref - 1) * hop + n_fft_big
+        pad = max(0, L_target - L)
+
+        last_vals = data[:, -1:]  # Shape (C,1)
+        pad_block = np.repeat(last_vals, pad, axis=1)  # Shape (C,pad)
+        return np.concatenate([data, pad_block], axis=1)
